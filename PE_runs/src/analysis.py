@@ -3,21 +3,23 @@ Post-processing utilities for EMRI PE runs with Eryn.
 
 Implemented functions:
 ----------
-========= data processing functions =========  
+========= data processing functions =========
 sampled_params_from_config  derive sampled param names and true values from config dict
 load_samples                load Eryn HDF backend; return per-temperature sample arrays
+load_samples_named          load Eryn HDF backend; return {param_name: (N_temps, N_iters, N_walkers)}
 plot_log_like               log-likelihood trace plot for one temperature
 cut_samples_autocorr        thin samples by integrated auto-correlation time
     This only makes sense for the cold chain
 filter_lost_walkers         remove stuck/lost walkers from the cold chain
     Again, only makes sense for cold chain
 
-========= Plotting functions =========    
+========= Plotting functions =========
 corner_plot                 multi-posterior corner plot driven by config
-    Flexible function which plots several posteriors on the same figure, allowing comparison
+    Flexible function which plots several posteriors on the same figure, allowing comparison.
+    entry['samples'] may be an ndarray (N, P) or a named dict {param: (N_temps, N_iters, N_walkers)}.
 plot_sky_position           Mollweide sky map with 99 % HDR inset
 
-========= Statistical functions =========  
+========= Statistical functions =========
 plot_chain_convergence      per-parameter trace plots
 plot_covariance_evolution   running marginal-variance curves
 plot_gelman_rubin           running Gelman-Rubin R-hat convergence diagnostics
@@ -40,7 +42,7 @@ from eryn.backends import HDFBackend as ErynHDFBackend
 from src.waveform import param_names_for
 
 
-# ── Parameter metadata ────────────────────────────────────────────────────────
+# Parameter metadata
 
 PARAM_LABELS: Dict[str, str] = {
     'M':          r'$M\,/\,M_{\odot}$',
@@ -62,7 +64,7 @@ PARAM_LABELS: Dict[str, str] = {
 SKY_PARAMS = frozenset({'theta_S', 'phi_S', 'theta_K', 'phi_K'})
 
 
-# ── Config helpers ────────────────────────────────────────────────────────────
+# Config helpers 
 
 def _emri_dict(config: dict) -> dict:
     """Return the EMRI parameter sub-dict, supporting both old and new layouts."""
@@ -119,7 +121,7 @@ def sampled_params_from_config(
     return sampled_names, np.array(true_vals)
 
 
-# ── Core sample loading ───────────────────────────────────────────────────────
+# sample loading
 
 def load_samples(
     file_path: str,
@@ -153,7 +155,53 @@ def load_samples(
     return samples_per_temp, reader, log_like, (N_iters, N_temps, N_walkers, N_params)
 
 
-# ── Log-likelihood plot ───────────────────────────────────────────────────────
+def load_samples_named(
+    file_path: str,
+    param_names: List[str],
+    discard: int = 0,
+) -> Tuple[Dict[str, np.ndarray], 'ErynHDFBackend', np.ndarray, tuple]:
+    """
+    Load samples from an Eryn HDF backend into a parameter-keyed dictionary.
+
+    Parameters
+    ----------
+    file_path   : path to the .h5 file
+    param_names : ordered list of sampled parameter names (as returned by
+                  ``sampled_params_from_config``); must match the number of
+                  parameters stored in the backend
+    discard     : number of burn-in iterations to discard
+
+    Returns
+    -------
+    named_samples : {param_name: ndarray (N_temps, N_iters, N_walkers)}
+    reader        : open ErynHDFBackend
+    log_like      : ndarray (N_iters, N_temps, N_walkers)
+    shape         : (N_iters, N_temps, N_walkers, N_params)
+    """
+    reader = ErynHDFBackend(file_path, read_only=True)
+    chain  = reader.get_chain(discard=discard)['model_0']
+    N_iters, N_temps, N_walkers = chain.shape[:3]
+    N_params = chain.shape[-1]
+
+    if len(param_names) != N_params:
+        raise ValueError(
+            f"len(param_names)={len(param_names)} does not match "
+            f"N_params={N_params} stored in {file_path}"
+        )
+
+    # chain: (N_iters, N_temps, N_walkers, 1, N_params) — squeeze model dim
+    traces = chain[:, :, :, 0, :]          # (N_iters, N_temps, N_walkers, N_params)
+    traces = traces.transpose(1, 0, 2, 3)  # (N_temps, N_iters, N_walkers, N_params)
+
+    named_samples = {
+        name: traces[:, :, :, k]
+        for k, name in enumerate(param_names)
+    }
+    log_like = reader.get_log_like(discard=discard)
+    return named_samples, reader, log_like, (N_iters, N_temps, N_walkers, N_params)
+
+
+# Log-likelihood plot
 
 def plot_log_like(
     log_like: np.ndarray,
@@ -199,7 +247,7 @@ def plot_log_like(
     return fig
 
 
-# ── Auto-correlation thinning ─────────────────────────────────────────────────
+# Auto-correlation thinning
 
 def cut_samples_autocorr(
     reader: ErynHDFBackend,
@@ -228,7 +276,7 @@ def cut_samples_autocorr(
         return samples_per_temp
 
 
-# ── Lost-walker filtering ─────────────────────────────────────────────────────
+#  Lost-walker filtering 
 
 def filter_lost_walkers(
     reader: ErynHDFBackend,
@@ -283,7 +331,29 @@ def filter_lost_walkers(
     return clean_samples, kept, ll_clean
 
 
-# ── Corner plot ───────────────────────────────────────────────────────────────
+#  Corner plot
+
+def _extract_flat_samples(
+    entry_samples,
+    active_names: List[str],
+    keep_idx: List[int],
+    temp: int = 0,
+) -> np.ndarray:
+    """
+    Return a (N_samples, N_active_params) array from either sample format.
+
+    Parameters
+    ----------
+    entry_samples : ndarray (N, P)  *or*  {param_name: ndarray(N_temps, N_iters, N_walkers)}
+    active_names  : ordered list of parameter names to extract
+    keep_idx      : positional indices of active_names within the legacy ndarray columns
+    temp          : temperature index to use when entry_samples is a named dict
+    """
+    if isinstance(entry_samples, dict):
+        cols = [entry_samples[name][temp].ravel() for name in active_names]
+        return np.column_stack(cols)
+    return np.array(entry_samples)[:, keep_idx]
+
 
 def corner_plot(
     samples_dict: Dict[str, Dict],
@@ -292,24 +362,59 @@ def corner_plot(
     inj_model: str = '',
     rec_model: str = '',
     exclude_sky: bool = False,
+    temp: int = 0,
     plot_name: Optional[str] = None,
+    range_overrides: Optional[Dict[str, object]] = None,
+    prior_bounds: Optional[Dict[str, Tuple[float, float]]] = None,
+    save_dpi=100
 ):
     """
     Overlay multiple posteriors on a single corner figure.
 
     Parameters
     ----------
-    samples_dict : {label: {'color': str, 'samples': ndarray (N, P)}}
-                   samples are aligned with `param_names`
-    true_vals    : injected values aligned with `param_names`
-    param_names  : names of the *sampled* parameters (no x_I0, no fixed)
+    samples_dict : {label: {'color': str, 'samples': s}}
+                   where ``s`` is either:
+                   - ndarray (N, P) aligned column-wise with ``param_names``
+                   - dict {param_name: ndarray (N_temps, N_iters, N_walkers)}
+                     as returned by ``load_samples_named``
+    true_vals    : injected values aligned with ``param_names``
+    param_names  : reference parameter list (defines order and true-value alignment)
     inj_model    : injection model name shown in the title
     rec_model    : recovery model name shown in the title
     exclude_sky  : drop sky-position params (theta_S, phi_S, theta_K, phi_K)
+    temp         : temperature index to use when samples are in named-dict format
     plot_name    : if given, save the figure here
+    range_overrides : {param_name: (lo, hi) or float}
+                      Per-parameter range override. A (lo, hi) tuple sets an
+                      absolute axis range; a scalar widens (>1) or narrows (<1)
+                      the auto-computed range around its midpoint. Useful when
+                      the percentile-based auto-range is too tight to tell a
+                      flat posterior from a peaked one.
+    prior_bounds : {param_name: (lo, hi)}
+                   Prior bounds drawn as dashed grey lines on diagonal and
+                   off-diagonal panels. Build from priors.build_priors output:
+                   ``{n: bounds[k] for k, n in enumerate(param_names)}``.
+                   Bounds outside the plotted axis range are silently clipped.
+
+    Notes
+    -----
+    When mixing 1PA (has chi2) and 0PA (no chi2) samples, pass each run's
+    samples as a named dict from ``load_samples_named``.  The function takes
+    the *intersection* of available parameter names across all entries so that
+    each posterior is plotted on the correct axis regardless of its model's
+    parameter ordering.
     """
+    # Determine the set of params available in every entry.
+    # Named-dict entries declare their own keys; legacy ndarray entries are
+    # assumed to cover all of param_names.
+    common = set(param_names)
+    for entry in samples_dict.values():
+        if isinstance(entry['samples'], dict):
+            common &= set(entry['samples'].keys())
+
     keep_idx = [i for i, n in enumerate(param_names)
-                if not (exclude_sky and n in SKY_PARAMS)]
+                if n in common and not (exclude_sky and n in SKY_PARAMS)]
 
     active_names  = [param_names[i] for i in keep_idx]
     active_true   = np.array([true_vals[i] for i in keep_idx])
@@ -322,12 +427,17 @@ def corner_plot(
 
     # Font size scales with figure dimension
     fig_size  = max(4.0, N * 2.5)
-    base_font = max(10, int(fig_size * 1.3))
+    base_font = max(30, int(fig_size * 1.2))
 
-    # Unified range across all datasets (robust percentiles)
+    # Unified range across all datasets (robust percentiles).
+    # Ranges are expanded to include the true value so it is always visible
+    # even when the posterior is significantly biased.
     all_samples = np.concatenate(
-        [np.array(e['samples'])[:, keep_idx] for e in samples_dict.values()], axis=0
+        [_extract_flat_samples(e['samples'], active_names, keep_idx, temp)
+         for e in samples_dict.values()],
+        axis=0,
     )
+    overrides = range_overrides or {}
     unified_range = []
     for i in range(N):
         col = all_samples[:, i]
@@ -335,10 +445,26 @@ def corner_plot(
         if std == 0:
             c = active_true[i] if np.isfinite(active_true[i]) else 0.0
             w = max(0.1 * abs(c), 1e-6)
-            unified_range.append((c - w, c + w))
+            lo, hi = c - w, c + w
         else:
-            lo, hi = np.percentile(col, [0.1, 99.9])
-            unified_range.append((lo, hi))
+            lo, hi = np.percentile(col, [0.002, 99.998])
+        if np.isfinite(active_true[i]):
+            span = max(hi - lo, 1e-30)
+            pad  = 0.05 * span
+            lo = min(lo, active_true[i] - pad)
+            hi = max(hi, active_true[i] + pad)
+
+        # Per-parameter override: (lo, hi) sets absolute range; a scalar acts
+        # as a half-width multiplier around the current midpoint.
+        ov = overrides.get(active_names[i])
+        if ov is not None:
+            if np.isscalar(ov):
+                mid = 0.5 * (lo + hi)
+                half = 0.5 * (hi - lo) * float(ov)
+                lo, hi = mid - half, mid + half
+            else:
+                lo, hi = float(ov[0]), float(ov[1])
+        unified_range.append((lo, hi))
 
     base_kwargs = dict(
         bins=30,
@@ -360,7 +486,7 @@ def corner_plot(
 
     for label, entry in samples_dict.items():
         color   = entry['color']
-        samples = np.array(entry['samples'])[:, keep_idx]
+        samples = _extract_flat_samples(entry['samples'], active_names, keep_idx, temp)
 
         try:
             figure = corner.corner(
@@ -391,11 +517,35 @@ def corner_plot(
             axes[yi, xi].axvline(active_true[xi], color='k', lw=0.8)
             axes[yi, xi].plot(active_true[xi], active_true[yi], 'sk', ms=3)
 
-    tick_fs = max(6, base_font - 6)
+    if prior_bounds:
+        prior_lo = [prior_bounds.get(n, (None, None))[0] for n in active_names]
+        prior_hi = [prior_bounds.get(n, (None, None))[1] for n in active_names]
+        line_kw = dict(color='grey', ls='--', lw=0.8, alpha=0.7)
+        for i in range(N):
+            if prior_lo[i] is not None:
+                axes[i, i].axvline(prior_lo[i], **line_kw)
+            if prior_hi[i] is not None:
+                axes[i, i].axvline(prior_hi[i], **line_kw)
+        for yi in range(N):
+            for xi in range(yi):
+                if prior_lo[xi] is not None:
+                    axes[yi, xi].axvline(prior_lo[xi], **line_kw)
+                if prior_hi[xi] is not None:
+                    axes[yi, xi].axvline(prior_hi[xi], **line_kw)
+                if prior_lo[yi] is not None:
+                    axes[yi, xi].axhline(prior_lo[yi], **line_kw)
+                if prior_hi[yi] is not None:
+                    axes[yi, xi].axhline(prior_hi[yi], **line_kw)
+
+    tick_fs = max(20, base_font - 8)
     for ax in figure.get_axes():
         ax.tick_params(axis='both', labelsize=tick_fs)
 
     legend_handles.append(mlines.Line2D([], [], color='k', lw=1.2, label='True value'))
+    if prior_bounds:
+        legend_handles.append(
+            mlines.Line2D([], [], color='grey', ls='--', lw=0.8, label='Prior bounds')
+        )
 
     title_parts = [p for p in [
         f'Injection: {inj_model}' if inj_model else '',
@@ -409,7 +559,7 @@ def corner_plot(
         legend_ax = axes[0, N - 1]
         legend_ax.legend(
             handles=legend_handles,
-            fontsize=max(8, base_font - 2),
+            fontsize=max(19, base_font - 2),
             frameon=True,
             loc='center',
         )
@@ -417,7 +567,7 @@ def corner_plot(
     else:
         figure.legend(
             handles=legend_handles,
-            fontsize=max(8, base_font - 2),
+            fontsize=max(25, base_font - 2),
             frameon=True,
             loc='upper right',
         )
@@ -428,12 +578,12 @@ def corner_plot(
     figure.set_size_inches(fig_size, fig_size)
 
     if plot_name:
-        figure.savefig(plot_name, bbox_inches='tight')
+        figure.savefig(plot_name, bbox_inches='tight', dpi=save_dpi)
 
     return figure
 
 
-# ── Sky position plot ─────────────────────────────────────────────────────────
+# Sky position plot
 
 def ecliptic_to_icrs(
     theta_S: np.ndarray,
@@ -474,11 +624,29 @@ def _hdr_bounds(
            float(y[mask].min()), float(y[mask].max())
 
 
+def _sky_columns(
+    entry_samples,
+    param_names: List[str],
+    temp: int = 0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Extract flat (N,) arrays for theta_S and phi_S from either sample format."""
+    if isinstance(entry_samples, dict):
+        return (
+            entry_samples['theta_S'][temp].ravel(),
+            entry_samples['phi_S'][temp].ravel(),
+        )
+    i_th = param_names.index('theta_S')
+    i_ph = param_names.index('phi_S')
+    arr  = np.asarray(entry_samples)
+    return arr[:, i_th], arr[:, i_ph]
+
+
 def plot_sky_position(
     samples_dict: Dict[str, Dict],
     param_names: List[str],
     true_theta_S: Optional[float] = None,
     true_phi_S:   Optional[float] = None,
+    temp: int = 0,
     plot_name: Optional[str] = None,
 ):
     """
@@ -486,18 +654,24 @@ def plot_sky_position(
 
     Parameters
     ----------
-    samples_dict : {label: {'color': str, 'samples': ndarray (N, P)}}
-                   samples aligned with `param_names`
-    param_names  : names of the sampled parameters (used to locate theta_S / phi_S)
+    samples_dict : {label: {'color': str, 'samples': s}}
+                   where ``s`` is ndarray (N, P) or named dict from
+                   ``load_samples_named``
+    param_names  : names of the sampled parameters (used for legacy ndarray lookup)
     true_theta_S : injected ecliptic colatitude (rad), optional
     true_phi_S   : injected ecliptic longitude (rad), optional
+    temp         : temperature index to use for named-dict samples
     """
-    if 'theta_S' not in param_names or 'phi_S' not in param_names:
-        warnings.warn("theta_S or phi_S not in param_names — sky plot skipped.")
-        return None
-
-    i_th = param_names.index('theta_S')
-    i_ph = param_names.index('phi_S')
+    # Check that sky params are available in at least the first entry
+    first_samples = next(iter(samples_dict.values()))['samples']
+    if isinstance(first_samples, dict):
+        if 'theta_S' not in first_samples or 'phi_S' not in first_samples:
+            warnings.warn("theta_S or phi_S not in samples dict — sky plot skipped.")
+            return None
+    else:
+        if 'theta_S' not in param_names or 'phi_S' not in param_names:
+            warnings.warn("theta_S or phi_S not in param_names — sky plot skipped.")
+            return None
 
     fig = plt.figure(figsize=(14, 7))
     ax_main = fig.add_subplot(111, projection='mollweide')
@@ -508,9 +682,9 @@ def plot_sky_position(
     legend_handles = []
 
     for label, entry in samples_dict.items():
-        color   = entry['color']
-        samples = np.asarray(entry['samples'])
-        ra, dec = ecliptic_to_icrs(samples[:, i_th], samples[:, i_ph])
+        color    = entry['color']
+        th_S, ph_S = _sky_columns(entry['samples'], param_names, temp)
+        ra, dec = ecliptic_to_icrs(th_S, ph_S)
         all_ra.append(ra)
         all_dec.append(dec)
 
@@ -536,7 +710,7 @@ def plot_sky_position(
     ax_main.legend(handles=legend_handles, loc='lower left', fontsize=10,
                    framealpha=0.8)
 
-    # ── Inset: 99 % HDR zoom (Cartesian) ────────────────────────────────────
+    # ── Inset: 99 % HDR zoom (Cartesian )
     if all_ra:
         ra_all  = np.concatenate(all_ra)
         dec_all = np.concatenate(all_dec)
@@ -551,8 +725,8 @@ def plot_sky_position(
 
             for label, entry in samples_dict.items():
                 color   = entry['color']
-                samples = np.asarray(entry['samples'])
-                ra, dec = ecliptic_to_icrs(samples[:, i_th], samples[:, i_ph])
+                th_S_i, ph_S_i = _sky_columns(entry['samples'], param_names, temp)
+                ra, dec = ecliptic_to_icrs(th_S_i, ph_S_i)
                 ax_ins.scatter(ra, dec, s=1.0, alpha=0.25,
                                color=color, rasterized=True)
 
@@ -612,7 +786,7 @@ def plot_sky_position(
     return fig
 
 
-# ── Chain convergence ─────────────────────────────────────────────────────────
+# Chain convergence
 
 def plot_chain_convergence(
     reader: ErynHDFBackend,
@@ -661,7 +835,7 @@ def plot_chain_convergence(
     return fig
 
 
-# ── Covariance evolution ──────────────────────────────────────────────────────
+# Covariance evolution 
 
 def plot_covariance_evolution(
     reader: ErynHDFBackend,
@@ -723,7 +897,7 @@ def plot_covariance_evolution(
     return fig
 
 
-# ── Gelman–Rubin convergence ──────────────────────────────────────────────────
+#  Gelman–Rubin convergence test
 
 def plot_gelman_rubin(
     reader: ErynHDFBackend,
@@ -737,7 +911,7 @@ def plot_gelman_rubin(
     """
     Running Gelman–Rubin R-hat statistic per parameter.
 
-    R-hat ≈ 1 indicates convergence. The dashed line marks
+    R-hat \sim 1 indicates convergence. The dashed line marks
     `convergence_threshold` (default 1.01).
 
     Returns
@@ -804,7 +978,7 @@ def plot_gelman_rubin(
     return rhat
 
 
-# ── Seaborn diagnostics ───────────────────────────────────────────────────────
+# Seaborn diagnostics 
 
 def plot_seaborn_diagnostics(
     samples: np.ndarray,
@@ -829,7 +1003,7 @@ def plot_seaborn_diagnostics(
     labels = [PARAM_LABELS.get(n, n) for n in param_names]
     df     = pd.DataFrame(samples, columns=labels)
 
-    # ── Pair plot ──────────────────────────────────────────────────────────
+    #  Pair plot
     pair_cols = labels[:max_pair_params]
     g = sns.pairplot(
         df[pair_cols],
@@ -848,7 +1022,7 @@ def plot_seaborn_diagnostics(
         )
     plt.show()
 
-    # ── Violin plot ────────────────────────────────────────────────────────
+    #  Violin plot
     # Normalize columns (z-score) so all fit on a single axis
     df_norm = (df - df.mean()) / df.std().replace(0, 1)
     df_melted = df_norm.melt(var_name='Parameter', value_name='z-score')

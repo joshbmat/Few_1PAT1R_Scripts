@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 
 def _waveform_cfg(block: dict) -> WaveformConfig:
+    lmax_raw = block.get("lmax", None)
     return WaveformConfig(
         model=block["model"],
         dt=float(block["dt"]),
@@ -49,6 +50,7 @@ def _waveform_cfg(block: dict) -> WaveformConfig:
         inspiral_kwargs=dict(block.get("inspiral_kwargs") or {}),
         amplitude_kwargs=dict(block.get("amplitude_kwargs") or {}),
         summation_kwargs=dict(block.get("summation_kwargs") or {}),
+        lmax=int(lmax_raw) if lmax_raw is not None else None,
     )
 
 
@@ -86,8 +88,7 @@ force_backend = "cuda12x" if use_gpu else None
 inj_wcfg = _waveform_cfg(cfg["Injection"]["Waveform"])
 rec_wcfg = _waveform_cfg(cfg["Recovery"]["Waveform"])
 if inj_wcfg.model != rec_wcfg.model:
-    raise ValueError("Injection and recovery models must share a parameter "
-                     "space (both '1PAT1R' or both '0PA_Kerr').")
+    logger.warning("Injection and recovery models are not the same. Expect biases. ")
 
 param_names = inj_wcfg.param_names()
 x_I0_index = param_names.index("x_I0") if "x_I0" in param_names else None
@@ -277,7 +278,16 @@ logger.info(f"Plots written to {plots_dir}")
 
 # Sampler
 backend = HDFBackend(fp)
-if bool(cfg["Sampler"]["continue_run"]) and os.path.exists(fp):
+resume_path = cfg["Sampler"].get("resume_backend", None)
+if resume_path:
+    if not os.path.exists(resume_path):
+        raise FileNotFoundError(
+            f"resume_backend path does not exist: {resume_path}"
+        )
+    logger.info(f"Resuming from existing backend: {resume_path}")
+    resume_reader = HDFBackend(resume_path, read_only=True)
+    start = resume_reader.get_last_sample()
+elif bool(cfg["Sampler"]["continue_run"]) and os.path.exists(fp):
     logger.info(f"Continuing from existing backend {fp}")
     start = backend.get_last_sample()
 

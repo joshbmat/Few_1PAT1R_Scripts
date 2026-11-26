@@ -11,6 +11,7 @@ principle needs to edit before running this script on a new test case.
 import argparse
 import logging
 import os
+import shutil
 import time
 
 import cupy as cp
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
 # We do this separately for injection and recovery since we want to be able to use different waveform settings for each
 # These return a dataclass config object that can be use to build a response wrapper callable with tuned settings 
 def _waveform_cfg(block: dict) -> WaveformConfig:
+    lmax_raw = block.get("lmax", None)
     return WaveformConfig(
         model=block["model"],
         dt=float(block["dt"]),
@@ -54,6 +56,7 @@ def _waveform_cfg(block: dict) -> WaveformConfig:
         inspiral_kwargs=dict(block.get("inspiral_kwargs") or {}),
         amplitude_kwargs=dict(block.get("amplitude_kwargs") or {}),
         summation_kwargs=dict(block.get("summation_kwargs") or {}),
+        lmax=int(lmax_raw) if lmax_raw is not None else None,
     )
 
 
@@ -70,7 +73,12 @@ def _response_cfg(block: dict, orbit_file: str) -> ResponseConfig:
         is_ecliptic_latitude=bool(block.get("is_ecliptic_latitude", False)),
     )
 
+from few import git_version
 
+git_commit = git_version.short_id
+logger.info(f'This test run was done using FEW 1PAT1R version {git_commit}')
+
+    
 def _emri_vector(emri_block: dict, model: str) -> list[float]:
     z = float(emri_block.get("z", 0.0))
     names = param_names_for(model)
@@ -139,8 +147,21 @@ N_t = xyz_data.shape[1]
 windowing = bool(cfg["Sampler"]["windowing"])
 filter_freq = bool(cfg["Sampler"]["filter_freq"])
 
-# window signal with a Tukey window to avoid spectral leakage
-window = cp.asarray(tukey(N_t, alpha=0.01)) if windowing else cp.ones(N_t)
+# Find the last non-zero sample across all TDI channels so that the window
+# only covers the actual injected signal. Zero-padding beyond Nt_injection
+# suppresses residuals caused by different waveform stopping conditions
+# (e.g. Kerr eccentric equatorial vs 1PA) without contaminating the FFT.
+nonzero_cols = cp.where(cp.any(xyz_data != 0.0, axis=0))[0]
+Nt_injection = int(nonzero_cols[-1]) + 1 if nonzero_cols.size > 0 else N_t
+logger.info(f"Injection signal length: {Nt_injection} / {N_t} samples "
+            f"({Nt_injection / N_t * 100:.1f}%)")
+
+if windowing:
+    win_core = cp.asarray(tukey(Nt_injection, alpha=0.01))
+    window = cp.zeros(N_t)
+    window[:Nt_injection] = win_core
+else:
+    window = cp.ones(N_t)
 
 # reduce data to in-band frequencies for faster likelihood evaluation
 freqs_inband, mask = inband_freqs(N_t, DT, filter_freq=filter_freq)
@@ -239,6 +260,7 @@ fixed_tag = "_".join(f"{n}_{cfg['Injection']['EMRI'][n]}" for n in fixed_names)
 tag = f"{cfg['Sampler']['name']}_fixed{fixed_tag}_{timestamp}"
 run_dir = os.path.join(home, "..", data_dir, f"{cfg['Sampler']['name']}_{timestamp}")
 os.makedirs(run_dir, exist_ok=True)
+shutil.copy(args.config, run_dir)
 fp = os.path.join(run_dir, f"SamplingResults_{tag}.h5")
 log_fp = os.path.join(run_dir, f"RunLog_{tag}.txt")
 
@@ -271,6 +293,7 @@ freqs_np = cp.asnumpy(freqs_inband)
 data_fft_np = cp.asnumpy(xyz_data_fft)
 rec_fft_np = cp.asnumpy(xyz_rec_true_fft)
 xyz_rec_true_np = cp.asnumpy(xyz_rec_true_td)
+window_np = cp.asnumpy(window)
 
 # X-channel FD: injection vs recovery-at-truth vs noise PSD
 fig, ax = plt.subplots(figsize=(9, 5))
@@ -289,16 +312,17 @@ fig.tight_layout()
 fig.savefig(os.path.join(plots_dir, f"{tag}_X_fd.png"), dpi=150)
 plt.close(fig)
 
-# Time-domain X channel + residual
+# Time-domain X channel + residual (windowed, matching what enters the likelihood)
 t_axis = t_init + np.arange(N_t) * DT
 fig, axes = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
-axes[0].plot(t_axis, xyz_data_np[0], lw=0.6, label="Injection")
-axes[0].plot(t_axis, xyz_rec_true_np[0], lw=0.6, ls="--",
+axes[0].plot(t_axis, xyz_data_np[0] * window_np, lw=0.6, label="Injection")
+axes[0].plot(t_axis, xyz_rec_true_np[0] * window_np, lw=0.6, ls="--",
                 label="Recovery at truth")
-axes[0].set_ylabel("TDI X")
+axes[0].set_ylabel("TDI X (windowed)")
 axes[0].legend()
-axes[1].plot(t_axis, xyz_data_np[0] - xyz_rec_true_np[0], lw=0.6, color="C3")
-axes[1].set_ylabel("Residual")
+axes[1].plot(t_axis, (xyz_data_np[0] - xyz_rec_true_np[0]) * window_np,
+             lw=0.6, color="C3")
+axes[1].set_ylabel("Residual (windowed)")
 axes[1].set_xlabel("Time [s]")
 for ax in axes:
     ax.grid(alpha=0.4)
@@ -326,7 +350,16 @@ logger.info(f"Plots written to {plots_dir}")
 ###################
 # Sampler and backend
 backend = HDFBackend(fp)
-if bool(cfg["Sampler"]["continue_run"]) and os.path.exists(fp):
+resume_path = cfg["Sampler"].get("resume_backend", None)
+if resume_path:
+    if not os.path.exists(resume_path):
+        raise FileNotFoundError(
+            f"resume_backend path does not exist: {resume_path}"
+        )
+    logger.info(f"Resuming from existing backend: {resume_path}")
+    resume_reader = HDFBackend(resume_path, read_only=True)
+    start = resume_reader.get_last_sample()
+elif bool(cfg["Sampler"]["continue_run"]) and os.path.exists(fp):
     logger.info(f"Continuing from existing backend {fp}")
     start = backend.get_last_sample()
 

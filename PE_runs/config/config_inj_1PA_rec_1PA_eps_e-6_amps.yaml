@@ -7,9 +7,9 @@ Injection:
     EMRI:
         # masses are source frame masses and will be redshifted with parameter z. 
         M: 1000000.0
-        mu: 10.0
-        a: 0.00002
-        p0: 9.0
+        mu: 1.0
+        a: 0.000002
+        p0: 8.0
         e0: 0.0
         x_I0: 1.0
         d_L: 0.1
@@ -21,7 +21,7 @@ Injection:
         Phi_theta0: 0.635376120342196
         Phi_r0: 4.2638433178190684
         chi2: 0.9
-        z: 1
+        z: 0.5
 
     Waveform:
         model: 1PAT1R              # '1PAT1R' or '0PA_Kerr'
@@ -53,7 +53,7 @@ Recovery:
     Waveform:
         model: 1PAT1R
         evolve_chi1: true
-        include_1PA_amps: true
+        include_1PA_amps: false
         dt: 5
         T: 2
         mode_selection_threshold: 0.0
@@ -65,7 +65,7 @@ Recovery:
         amplitude_kwargs: {}
 
 Sampler:
-    name: test_1
+    name: inj_1PA_rec_1PA_eps_e-6_amps
     windowing: true
     filter_freq: true
     num_samples: 10000

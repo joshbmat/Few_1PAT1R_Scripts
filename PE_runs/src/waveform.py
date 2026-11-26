@@ -12,7 +12,7 @@ Supports two models:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import cupy as cp
 
@@ -49,7 +49,7 @@ def sky_indices_for(model: str) -> tuple[int, int]:
 @dataclass
 class WaveformConfig:
     """Settings for a single waveform evaluation (injection or recovery)."""
-    model: Literal["1PAT1R", "0PA_Kerr"] = "1PAT1R"
+    model: Literal["1PAT1R", "0PA_Kerr", "FastSchwarzschildEccentricFlux", "FastSchwarzschildEccentricFluxBicubic"] = "1PAT1R"
     dt: float = 5.0
     T: float = 2.0
     mode_selection_threshold: float = 0.0
@@ -60,6 +60,11 @@ class WaveformConfig:
     inspiral_kwargs: Dict[str, Any] = field(default_factory=dict)
     amplitude_kwargs: Dict[str, Any] = field(default_factory=dict)
     summation_kwargs: Dict[str, Any] = field(default_factory=dict)
+    # Restrict mode content to l <= lmax.  None means no restriction.
+    # Set to 5 when recovering a 1PA injection with a 0PA model so both
+    # templates use the same harmonic content (Waveform1PAT1R only has
+    # amplitudes up to l=5).
+    lmax: Optional[int] = None
 
     # define param names based on model (handles chi2 as extra param)
     def param_names(self) -> list[str]:
@@ -86,6 +91,15 @@ class ResponseConfig:
     remove_garbage: bool = False
 
 
+def _mode_selection_from_lmax(lmax: int) -> List[Tuple]:
+    """
+    Return all (l, m, n=0, k=0) modes with l <= lmax for equatorial circular
+    orbits.  Positive m only; FEW derives negative-m counterparts internally.
+    """
+    return [(l, m, 0, 0) for l in range(2, lmax + 1) for m in range(1, l + 1)]
+
+
+
 class EMRIWave(ParallelModuleBase):
     """
     Unified waveform callable that dispatches to the right FEW backend
@@ -105,24 +119,68 @@ class EMRIWave(ParallelModuleBase):
         # Should return h+ - ihx in detector frame, with 1PA effects toggled on/off
         if cfg.model == "1PAT1R":
             from few.waveform import GenerateEMRIWaveform
+            # Model toggles must be set on the *constructors* of the relevant FEW
+            # modules, not passed at call time. Call-time copies flow into the
+            # summation module's **kwargs (base.py:_generate_waveform ->
+            # create_waveform -> sum) and are silently discarded:
+            #   include_1PA_amps -> AmplitudeCirc1PAT1R(zero_PA_amps_only=...)
+            #   evolve_chi1      -> TrajectoryCirc1PAT1R(evolve_primary=...)
+            #   pad_output       -> SummationBase(pad_output=...)  (via sum_kwargs)
+            amplitude_kwargs = {
+                **cfg.amplitude_kwargs,
+                "zero_PA_amps_only": (not cfg.include_1PA_amps),
+            }
+            inspiral_kwargs = {
+                **cfg.inspiral_kwargs,
+                "evolve_primary": cfg.evolve_chi1,
+            }
             self._gen = GenerateEMRIWaveform(
-                'Waveform1PAT1R',
+                'Circ1PAT1R',
                 return_list=False,
-                inspiral_kwargs=cfg.inspiral_kwargs,
-                amplitude_kwargs=cfg.amplitude_kwargs,
+                inspiral_kwargs=inspiral_kwargs,
+                amplitude_kwargs=amplitude_kwargs,
+                sum_kwargs={"pad_output": True, **cfg.summation_kwargs},
                 frame='detector',
             )
             self._call = self._call_1pa
         elif cfg.model == "0PA_Kerr":
             from few.waveform import GenerateEMRIWaveform
+            mode_selector_kwargs = {}
+            if cfg.lmax is not None:
+                mode_selector_kwargs["mode_selection"] = _mode_selection_from_lmax(cfg.lmax)
             self._gen = GenerateEMRIWaveform(
                 "FastKerrEccentricEquatorialFlux",
                 return_list=False,
                 inspiral_kwargs=cfg.inspiral_kwargs,
                 amplitude_kwargs=cfg.amplitude_kwargs,
+                sum_kwargs={"pad_output": True, **cfg.summation_kwargs},
+                mode_selector_kwargs=mode_selector_kwargs or None,
                 frame="detector",
             )
             self._call = self._call_0pa
+        elif cfg.model == "FastSchwarzschildEccentricFluxBicubic":
+            from few.waveform import GenerateEMRIWaveform
+            self._gen = GenerateEMRIWaveform(
+                'FastSchwarzschildEccentricFluxBicubic',
+                return_list=False,
+                inspiral_kwargs=cfg.inspiral_kwargs,
+                amplitude_kwargs=cfg.amplitude_kwargs,
+                sum_kwargs={"pad_output": True, **cfg.summation_kwargs},
+                frame='detector',
+            )
+            self._call = self._call_schwarzschild
+        elif cfg.model == "FastSchwarzschildEccentricFlux":
+            from few.waveform import GenerateEMRIWaveform
+            self._gen = GenerateEMRIWaveform(
+                'FastSchwarzschildEccentricFlux',
+                return_list=False,
+                inspiral_kwargs=cfg.inspiral_kwargs,
+                amplitude_kwargs=cfg.amplitude_kwargs,
+                sum_kwargs={"pad_output": True, **cfg.summation_kwargs},
+                frame='detector',
+            )
+            self._call = self._call_schwarzschild
+        
         else:
             raise ValueError(f"Unknown waveform model: {cfg.model}")
 
@@ -131,26 +189,36 @@ class EMRIWave(ParallelModuleBase):
         return ["fastlisaresponse_" + b for b in cls.GPU_RECOMMENDED()]
 
     def _call_1pa(self, *params, **waveform_kwargs):
-        # chi2 lives at index 5 in PARAM_NAMES_1PA; FEW expects it as a keyword.
-        # Strip it from the positional vector and forward the 0PA-style params.
+        # chi2 lives at index 5 in PARAM_NAMES_1PA; FEW's GenerateEMRIWaveform
+        # requires it as a POSITIONAL extra argument (it checks len(add_args) == 1
+        # and raises if chi2 is supplied as a keyword). Strip it from the
+        # positional vector, forward the remaining 0PA-style params, then chi2.
+        # The include_1PA_amps / evolve_chi1 / pad_output toggles are wired into
+        # the module constructors in __init__, not passed here.
         chi2 = params[5]
         params_0pa = params[:5] + params[6:]
         return self._gen(
             *params_0pa,
-            chi2=chi2,
+            chi2,
             dt=self.cfg.dt, T=self.T_waveform,
-            zero_PA_amps_only=(not self.cfg.include_1PA_amps),
-            evolve_primary=self.cfg.evolve_chi1,
-            pad_output=True,
         )
 
     def _call_0pa(self, *params, **waveform_kwargs):
-        waveform_kwargs = dict(
+        return self._gen(
+            *params,
             T=self.T_waveform, dt=self.cfg.dt,
             mode_selection_threshold=self.cfg.mode_selection_threshold,
-            pad_output=True,
         )
-        return self._gen(*params, **waveform_kwargs)
+    def _call_schwarzschild(self, *params, **waveform_kwargs):
+        # exclude a from the list as it is not a parameter in this model
+        # params = list(params)
+        # params.pop(2)
+        # params.pop(4)
+        return self._gen(
+            *params,
+            T=self.T_waveform, dt=self.cfg.dt,
+            # mode_selector_kwargs=self.cfg.mode_selection_threshold,
+        )
 
     def __call__(self, *params, **waveform_kwargs):
         h = self._call(*params, **waveform_kwargs)
@@ -206,10 +274,7 @@ def build_response(
     )
 
     # Tell the wave generator to zero-pad up to the exact length that
-    # fastlisaresponse expects (pyResponseTDI.num_pts). Without this,
-    # plunging systems whose inspiral ends before T_response would produce
-    # a waveform that is too short, triggering the assert inside
-    # get_projections even when pad_output=True is set on the FEW generator.
+    # fastlisaresponse expects (pyResponseTDI.num_pts)
     wave.min_output_length = response.response_model.num_pts
 
     def _call(*params):

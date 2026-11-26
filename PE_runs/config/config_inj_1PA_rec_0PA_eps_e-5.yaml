@@ -9,7 +9,7 @@ Injection:
         M: 1000000.0
         mu: 10.0
         a: 0.00002
-        p0: 10.0
+        p0: 9.306
         e0: 0.0
         x_I0: 1.0
         d_L: 0.1
@@ -57,6 +57,7 @@ Recovery:
         dt: 5
         T: 2
         mode_selection_threshold: 0.0
+        lmax: 5                          # match 1PA mode content (l<=5 only)
         inspiral_kwargs:
             DENSE_STEPPING: 0
             max_init_len: 1000

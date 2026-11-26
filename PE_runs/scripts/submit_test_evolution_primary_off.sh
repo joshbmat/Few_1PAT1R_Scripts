@@ -9,7 +9,7 @@
 #SBATCH --mail-type=FAIL,BEGIN,END
 #SBATCH --mail-user=bert.depoorter@student.kuleuven.be
 #SBATCH -A lp_lisagw
-#SBATCH --job-name=test_1PA_amps_off
+#SBATCH --job-name=test_evolution_primary_off
 
 module load GCC/11.3.0 GSL CUDA/12 FFTW/3.3.10-GCC-11.3.0 
 conda activate emri_env_ddpc

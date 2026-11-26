@@ -1,9 +1,11 @@
 *.DS_Store
 *.ipynb_checkpoints/
-validation/PE_test_runs/src/__pycache__/
+PE_runs/src/__pycache__/
 .vscode
 sampling_data/
 Plots/
-validation/PE_test_runs/Plots/
-validation/PE_test_runs/sampling_data/
-validation/PE_test_runs/scripts/out/
+PE_runs/Plots/
+PE_runs/sampling_data/
+PE_runs/scripts/out/
+*.png
+PE_runs/scripts/**/out/

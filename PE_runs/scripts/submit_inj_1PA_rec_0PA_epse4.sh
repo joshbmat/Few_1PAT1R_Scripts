@@ -15,7 +15,7 @@ module load GCC/11.3.0 GSL CUDA/12 FFTW/3.3.10-GCC-11.3.0
 conda activate emri_env_ddpc
 nvidia-smi
 
-HOME_FOLDER=/data/leuven/367/vsc36785/LISA/Few_1PAT1R_Scripts/validation/PE_test_runs
+HOME_FOLDER=/data/leuven/367/vsc36785/LISA/Few_1PAT1R_Scripts/PE_runs
 SAMPLE_SCRIPTS=$HOME_FOLDER/PE_response.py
 INFERENCE_PARAMS=$HOME_FOLDER/config/config_inj_1PA_rec_0PA_eps_e-4.yaml
 

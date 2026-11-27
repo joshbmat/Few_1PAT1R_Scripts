@@ -783,6 +783,42 @@ def plunge_trimmed_T(case, T=T_OBS, dt=DT, trim_hours=6.0, evolve_primary=None, 
     return T
 
 
+try:                                       # the year fastlisaresponse sizes its output with
+    from fastlisaresponse.response import YRSID_SI as _YRSID_FLR
+except ImportError:
+    _YRSID_FLR = YRSID_SI
+
+
+def next_fast_len(n, primes=(2, 3, 5, 7)):
+    """Smallest m >= n whose prime factors are all in `primes`."""
+    def smooth(m):
+        for p in primes:
+            while m % p == 0:
+                m //= p
+        return m == 1
+    m = n
+    while not smooth(m):
+        m += 1
+    return m
+
+
+def snap_Tobs(T_response, dt=DT, verbose=True):
+    """
+    Round T_response up so the response output length is 7-smooth.
+
+    ResponseWrapper produces n = int(Tobs * YRSID / dt) samples, and the inner products FFT that
+    length.  A large prime factor in n makes cuFFT fall back to Bluestein, whose power-of-two
+    workspace (>= 2n) can fail to allocate and surfaces as CUFFT_INTERNAL_ERROR (e.g. a plunge-
+    trimmed n = 9055877 = 61 * 148457).  Rounding *up* loses no signal: PaddedEMRIWaveform
+    zero-pads the waveform to the response length.
+    """
+    n = int(T_response * _YRSID_FLR / dt)
+    n_fast = next_fast_len(n)
+    if verbose and n_fast != n:
+        print(f"  response length {n} -> {n_fast} (7-smooth, for the FFT)")
+    return (n_fast + 0.5) * dt / _YRSID_FLR     # +0.5 so int() lands on n_fast exactly
+
+
 def response_kwargs(T, dt=DT, tdi_chan=None, orbits=None, verbose=True):
     """
     ResponseWrapper kwargs matching src/waveform.py::build_response.
@@ -796,6 +832,7 @@ def response_kwargs(T, dt=DT, tdi_chan=None, orbits=None, verbose=True):
     StableEMRIFisher appends it after Phi_r0, so theta_S/phi_S each sit one slot earlier here.
     """
     T_response, t0 = response_timing(T, dt, verbose=verbose)
+    T_response = snap_Tobs(T_response, dt, verbose=verbose)
     return dict(
         Tobs=T_response,
         dt=dt,

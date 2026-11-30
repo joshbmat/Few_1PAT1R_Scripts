@@ -11,7 +11,6 @@ principle needs to edit before running this script on a new test case.
 import argparse
 import logging
 import os
-import shutil
 import time
 
 import cupy as cp
@@ -23,6 +22,7 @@ from eryn.moves import StretchMove
 from lisaconstants import ASTRONOMICAL_YEAR
 from lisaorbits import OEMOrbits
 from mojito import MojitoL1File
+from ruamel.yaml import YAML
 from scipy.signal.windows import tukey
 
 from src.io import param_load
@@ -80,15 +80,16 @@ logger.info(f'This test run was done using FEW 1PAT1R version {git_commit}')
 
     
 def _emri_vector(emri_block: dict, model: str) -> list[float]:
-    z = float(emri_block.get("z", 0.0))
+    # Masses in the config are detector-frame masses; no redshift conversion is
+    # applied here. Refuse configs that still carry a non-zero z so that old
+    # source-frame configs are not silently run with the wrong masses.
+    if float(emri_block.get("z", 0.0) or 0.0) != 0.0:
+        raise ValueError(
+            "Config contains a non-zero 'z'. PE_response.py expects detector-frame "
+            "masses: multiply M and mu by (1+z) in the config and remove z."
+        )
     names = param_names_for(model)
-    params = []
-    for n in names:
-        val = float(emri_block[n])
-        if n in ("M", "mu"):
-            val *= (1.0 + z)
-        params.append(val)
-    return params
+    return [float(emri_block[n]) for n in names]
 
 
 parser = argparse.ArgumentParser()
@@ -180,6 +181,33 @@ inv_cov, psd_diag = build_inv_covariance(
     channels=resp_cfg.tdi_chan,
 )
 
+# Rescale the injection to the requested optimal SNR by adjusting d_L.
+# h \propto 1/d_L exactly (FEW distance factor, linear TDI response), so
+#   d_L_true = d_L_ref * SNR_ref / SNR_target,  d -> d * SNR_target / SNR_ref.
+# The config d_L acts as a reference distance only when SNR is set.
+snr_target = cfg["Injection"]["Waveform"].get("SNR", None)
+d_L_ref = float(cfg["Injection"]["EMRI"]["d_L"])
+snr_ref = float(cp.sqrt(inner_prod_tdi(xyz_data_fft, xyz_data_fft, inv_cov)))
+if snr_target is not None:
+    snr_target = float(snr_target)
+    if not (snr_target > 0 and np.isfinite(snr_ref) and snr_ref > 0):
+        raise ValueError(f"Cannot rescale: SNR_ref={snr_ref}, SNR_target={snr_target}")
+    scale = snr_target / snr_ref
+    d_L_true = d_L_ref / scale
+    xyz_data_fft *= scale
+    xyz_data_np *= scale
+    inj_params[param_names_for(inj_wcfg.model).index("d_L")] = d_L_true
+    cfg["Injection"]["EMRI"]["d_L"] = d_L_true   # propagates to rec truth + saved config
+    cfg["Injection"]["SNR_rescaling"] = {
+        "d_L_reference": d_L_ref,
+        "SNR_at_reference": snr_ref,
+        "SNR_target": snr_target,
+    }
+    logger.info(f"SNR at d_L_ref={d_L_ref:.4f} Gpc: {snr_ref:.3f}; "
+                f"rescaled to SNR={snr_target:.3f} -> d_L={d_L_true:.6f} Gpc")
+else:
+    d_L_true = d_L_ref
+
 # set up response for Recovery
 logger.info(f"Building recovery response ({rec_wcfg.model})")
 rec_response = build_response(rec_wcfg, resp_cfg, t_init, t0_orbits,
@@ -252,15 +280,25 @@ if not np.all(np.isfinite(priors.logpdf(flat))):
     raise ValueError("Starting positions outside prior support.")
 
 # Create a shortt summary of set-up and checks: SNR, mismatch at true vals, starting loglikelihood values.
-home = os.getcwd()
+# Anchor output on the directory of this script (PE_runs/), not on the cwd,
+# so the output location does not depend on where sbatch was called from.
+home = os.path.dirname(os.path.abspath(__file__))
 data_dir = cfg["Sampler"]["sampling_data_path"]
 # Add timestamp to avoid overwriting previous runs by accident.
 timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
 fixed_tag = "_".join(f"{n}_{cfg['Injection']['EMRI'][n]}" for n in fixed_names)
-tag = f"{cfg['Sampler']['name']}_fixed{fixed_tag}_{timestamp}"
-run_dir = os.path.join(home, "..", data_dir, f"{cfg['Sampler']['name']}_{timestamp}")
+snr_tag = f"_SNR{snr_target:g}" if snr_target is not None else ""
+tag = f"{cfg['Sampler']['name']}{snr_tag}_fixed{fixed_tag}_{timestamp}"
+run_dir = os.path.join(home, data_dir, f"{cfg['Sampler']['name']}{snr_tag}_{timestamp}")
 os.makedirs(run_dir, exist_ok=True)
-shutil.copy(args.config, run_dir)
+
+# Save the updated config (true, SNR-rescaled d_L) under the original file
+# name: downstream tools glob a single *.yaml in run_dir and expect truth values in there, 
+# not from the version in config/
+_yaml = YAML()
+_yaml.indent(mapping=2, sequence=4, offset=2)
+with open(os.path.join(run_dir, os.path.basename(args.config)), "w") as f:
+    _yaml.dump(cfg, f)
 fp = os.path.join(run_dir, f"SamplingResults_{tag}.h5")
 log_fp = os.path.join(run_dir, f"RunLog_{tag}.txt")
 
@@ -281,6 +319,9 @@ with open(log_fp, "w") as f:
     f.write(f"Sampler: ntemps={n_temps}, nwalkers={nwalkers}, "
             f"iterations={cfg['Sampler']['num_samples']}, "
             f"d={cfg['Sampler']['d']}\n")
+    f.write(f"SNR at reference d_L={d_L_ref:.6f} Gpc: {snr_ref:.4f}\n")
+    f.write(f"Target SNR: {snr_target}\n")
+    f.write(f"Injected d_L (truth): {d_L_true:.6f} Gpc\n")
     f.write(f"SNR (injection): {snr:.4f}\n")
     f.write(f"Mismatch (inj vs recov at truth): {mm:.6e}\n")
     f.write(f"loglike at truth: {ll_truth:.6e}\n")
@@ -328,6 +369,7 @@ for ax in axes:
     ax.grid(alpha=0.4)
 fig.tight_layout()
 fig.savefig(os.path.join(plots_dir, f"{tag}_X_td.png"), dpi=150)
+plt.close(fig)
 
 # Sepctrogram of the injected signal (X channel)
 fig, ax = plt.subplots(figsize=(10, 5))

@@ -7,24 +7,24 @@ Data:
     /scratch/leuven/367/vsc36785/MojitoLight/SIM_data/brickmarket/mojito_light_v1_0_0/data/NOISE/L1/NOISE_731d_2.5s_L1_source0_0_20251206T220508924302Z.h5
 Injection:
   EMRI:
-    M: 733495.4619255429
-    mu: 73.34954619255429
+    M: 1000000.0
+    mu: 100.0
     a: 0.0002
     p0: 15.7905
     e0: 0.0
     chi2: 0.9
     x_I0: 1.0
     d_L: 2.0
-    theta_S: 2.4314546363447995
-    phi_S: 2.757554564287996
-    theta_K: 2.6973649175810768
-    phi_K: 4.381692553882582
+    theta_S: 1.4506
+    phi_S: 3.1732
+    theta_K: 1.4986
+    phi_K: 3.9403
     Phi_phi0: 0.5917337285168199
     Phi_theta0: 6.13001602516006
     Phi_r0: 4.782381792256834
-    z: 0.3633349514867345
   Waveform:
     model: 1PAT1R
+    SNR: 50.0
     evolve_chi1: true
     include_1PA_amps: true
     dt: 5.0

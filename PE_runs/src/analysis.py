@@ -36,10 +36,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import seaborn as sns
 import corner
+from scipy.ndimage import gaussian_filter
 
 from eryn.backends import HDFBackend as ErynHDFBackend
 
-from src.waveform import param_names_for
 
 
 # Parameter metadata
@@ -99,6 +99,8 @@ def sampled_params_from_config(
     sampled_names : list of str
     true_vals     : float array aligned with sampled_names (NaN if absent)
     """
+    from src.waveform import param_names_for   # lazy: src.waveform needs cupy
+
     rec_wf  = _rec_waveform(config)
     model   = rec_wf.get('model', '0PA_Kerr')
     all_names = param_names_for(model)
@@ -366,7 +368,9 @@ def corner_plot(
     plot_name: Optional[str] = None,
     range_overrides: Optional[Dict[str, object]] = None,
     prior_bounds: Optional[Dict[str, Tuple[float, float]]] = None,
-    save_dpi=100
+    save_dpi=100,
+    union: bool = False,
+    range_pad: float = 0.0,
 ):
     """
     Overlay multiple posteriors on a single corner figure.
@@ -396,22 +400,33 @@ def corner_plot(
                    off-diagonal panels. Build from priors.build_priors output:
                    ``{n: bounds[k] for k, n in enumerate(param_names)}``.
                    Bounds outside the plotted axis range are silently clipped.
+    union        : plot every parameter sampled by *any* entry instead of the
+                   intersection. Entries lacking a parameter (e.g. 0PA without
+                   chi2) are drawn only on the panels they have. At least one
+                   entry must cover all plotted parameters.
+    range_pad    : extra margin on each side of the auto-computed axis range,
+                   as a fraction of its width (applied before range_overrides).
 
     Notes
     -----
     When mixing 1PA (has chi2) and 0PA (no chi2) samples, pass each run's
-    samples as a named dict from ``load_samples_named``.  The function takes
-    the *intersection* of available parameter names across all entries so that
+    samples as a named dict from load_samples_named.  The function takes
+    the intersection of available parameter names across all entries so that
     each posterior is plotted on the correct axis regardless of its model's
     parameter ordering.
     """
     # Determine the set of params available in every entry.
-    # Named-dict entries declare their own keys; legacy ndarray entries are
-    # assumed to cover all of param_names.
+    def _has(entry):
+        s = entry['samples']
+        return set(s.keys()) if isinstance(s, dict) else set(param_names)
+
     common = set(param_names)
     for entry in samples_dict.values():
-        if isinstance(entry['samples'], dict):
-            common &= set(entry['samples'].keys())
+        common = (common | _has(entry)) if union else (common & _has(entry))
+    common &= set(param_names)
+    if union and not any(common <= _has(e) for e in samples_dict.values()):
+        warnings.warn("union=True: no entry covers all parameters; using the intersection.")
+        common = set.intersection(*(_has(e) for e in samples_dict.values())) & set(param_names)
 
     keep_idx = [i for i, n in enumerate(param_names)
                 if n in common and not (exclude_sky and n in SKY_PARAMS)]
@@ -429,18 +444,17 @@ def corner_plot(
     fig_size  = max(4.0, N * 2.5)
     base_font = max(30, int(fig_size * 1.2))
 
-    # Unified range across all datasets (robust percentiles).
     # Ranges are expanded to include the true value so it is always visible
-    # even when the posterior is significantly biased.
-    all_samples = np.concatenate(
-        [_extract_flat_samples(e['samples'], active_names, keep_idx, temp)
-         for e in samples_dict.values()],
-        axis=0,
-    )
+    def _column(entry, i):
+        s = entry['samples']
+        if isinstance(s, dict):
+            return s[active_names[i]][temp].ravel() if active_names[i] in s else np.empty(0)
+        return np.asarray(s)[:, keep_idx[i]]
+
     overrides = range_overrides or {}
     unified_range = []
     for i in range(N):
-        col = all_samples[:, i]
+        col = np.concatenate([_column(e, i) for e in samples_dict.values()])
         std = np.std(col)
         if std == 0:
             c = active_true[i] if np.isfinite(active_true[i]) else 0.0
@@ -453,9 +467,10 @@ def corner_plot(
             pad  = 0.05 * span
             lo = min(lo, active_true[i] - pad)
             hi = max(hi, active_true[i] + pad)
+        if range_pad:
+            span = hi - lo
+            lo, hi = lo - range_pad * span, hi + range_pad * span
 
-        # Per-parameter override: (lo, hi) sets absolute range; a scalar acts
-        # as a half-width multiplier around the current midpoint.
         ov = overrides.get(active_names[i])
         if ov is not None:
             if np.isscalar(ov):
@@ -482,32 +497,62 @@ def corner_plot(
     )
 
     figure       = None
-    legend_handles = []
+    legend_handles = {}
 
-    for label, entry in samples_dict.items():
-        color   = entry['color']
+    full_cov = [l for l, e in samples_dict.items() if set(active_names) <= _has(e)]
+    partial  = [l for l in samples_dict if l not in full_cov]
+
+    for label in full_cov:
+        entry   = samples_dict[label]
         samples = _extract_flat_samples(entry['samples'], active_names, keep_idx, temp)
-
         try:
-            figure = corner.corner(
-                samples,
-                fig=figure,
-                color=color,
-                alpha=0.7,
-                **base_kwargs,
-            )
+            figure = corner.corner(samples, fig=figure, color=entry['color'], alpha=0.7, **base_kwargs)
         except Exception as exc:
             warnings.warn(f"corner.corner failed for '{label}': {exc}")
             continue
-
-        legend_handles.append(
-            mlines.Line2D([], [], color=color, alpha=0.7, label=label)
-        )
+        legend_handles[label] = mlines.Line2D([], [], color=entry['color'], alpha=0.7, label=label)
 
     if figure is None:
         return None
 
     axes = np.array(figure.axes).reshape((N, N))
+
+    for label in partial:
+        entry = samples_dict[label]
+        have  = [i for i in range(N) if active_names[i] in _has(entry)]
+        cols  = {i: _column(entry, i) for i in have}
+        for i in have:                                 
+            n, b = np.histogram(cols[i], bins=base_kwargs['bins'], range=unified_range[i])
+            n = gaussian_filter(n.astype(float), 1)
+            axes[i, i].plot(np.repeat(b, 2)[1:-1], np.repeat(n, 2), color=entry['color'], alpha=0.7)
+        for yi in have:
+            for xi in have:
+                if xi < yi:
+                    ax = axes[yi, xi]
+                    # hist2d calls set_[xy]scale, which resets corner's tick locators/formatters
+                    ticks = [(t, t.get_major_locator(), t.get_major_formatter()) for t in (ax.xaxis, ax.yaxis)]
+                    corner.hist2d(cols[xi], 
+                                  cols[yi], 
+                                  ax=axes[yi, xi], 
+                                  color=entry['color'],
+                                  range=[unified_range[xi], unified_range[yi]],
+                                  bins=base_kwargs['bins'], 
+                                  levels=base_kwargs['levels'],
+                                  smooth=base_kwargs['smooth'], 
+                                  plot_datapoints=False,
+                                  quiet=True, 
+                                  new_fig=False, 
+                                  alpha=0.7)
+                    for t, loc, fmt in ticks:
+                        t.set_major_locator(loc); t.set_major_formatter(fmt)
+        legend_handles[label] = mlines.Line2D([], [], color=entry['color'], alpha=0.7, label=label)
+    legend_handles = [legend_handles[l] for l in samples_dict if l in legend_handles]
+
+    # corner scales each 1D panel to the first posterior drawn; rescale to the tallest
+    for i in range(N):
+        ys = [ln.get_ydata() for ln in axes[i, i].get_lines() if len(ln.get_ydata()) > 2]
+        if ys:
+            axes[i, i].set_ylim(0, 1.1 * max(np.max(y) for y in ys))
 
     for i in range(N):
         axes[i, i].axvline(active_true[i], color='k', lw=1.2)

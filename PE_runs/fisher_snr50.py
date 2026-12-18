@@ -93,16 +93,62 @@ logger.info(f"t0_L1={t0_l1}, t_init={t_init}, T_response={T_response} yr")
 noise_freqs, xyz_cov = load_mojito_xyz_covariance(args.noise_file, central_freq)
 
 
+NOTCH_TOL = 1e-8     # bins whose coherence matrix has min eigenvalue <= this are masked
+NOTCH_SCALE = 1e30   # masked bins get NOTCH_SCALE * max PSD on the diagonal: no weight
+_csd_cache = {}
+
+
+def _notch_mask(cov, chunk=1_000_000):
+    """True where the (N_f, 3, 3) interpolated CSD is not positive definite.
+
+    Tested on the coherence matrix S_ij / sqrt(S_ii S_jj), as SEF whitens it.
+    The cubic spline of the Mojito estimate undershoots around the TDI notches
+    (deepest at c/2L ~ 0.06 Hz), giving negative PSDs there.
+    """
+    diag = np.real(np.diagonal(cov, axis1=1, axis2=2))      # (N_f, 3)
+    bad = np.any(diag <= 0.0, axis=1)
+    for s in range(0, len(cov), chunk):
+        sl = slice(s, s + chunk)
+        ok = ~bad[sl]
+        d = 1.0 / np.sqrt(diag[sl][ok])
+        coh = cov[sl][ok] * d[:, :, None] * d[:, None, :]
+        coh = 0.5 * (coh + np.conj(coh.transpose(0, 2, 1)))
+        idx = np.flatnonzero(ok) + s
+        bad[idx] = np.linalg.eigvalsh(coh)[:, 0] <= NOTCH_TOL
+    return bad
+
+
 def noise_csd(f, **kwargs):
-    """(3, 3, N_f) one-sided CSD; outside the estimate's grid it is held constant."""
-    f = np.clip(f, noise_freqs[0], noise_freqs[-1])
-    return cp.asarray(np.ascontiguousarray(
-        _interp_covariance(noise_freqs, xyz_cov, f).transpose(1, 2, 0)))
+    """(3, 3, N_f) one-sided CSD; outside the estimate's grid it is held constant.
+
+    Bins where the interpolated matrix is not positive definite are treated as
+    notches: replaced by a huge diagonal, so they carry no weight. The PE
+    likelihood (build_inv_covariance) inverts these bins unchecked.
+    """
+    key = (len(f), float(f[0]), float(f[-1]))
+    if key in _csd_cache:
+        return _csd_cache[key]
+    f_clip = np.clip(f, noise_freqs[0], noise_freqs[-1])
+    cov = _interp_covariance(noise_freqs, xyz_cov, f_clip)     # (N_f, 3, 3)
+    bad = _notch_mask(cov)
+    if bad.any():
+        big = NOTCH_SCALE * np.max(np.real(np.diagonal(cov[~bad], axis1=1, axis2=2)))
+        cov[bad] = big * np.eye(3)
+        fb = np.asarray(f)[bad]
+        in_band = fb >= FMIN
+        logger.info(f"Noise: masked {bad.sum()} non-positive-definite bins "
+                    f"({in_band.sum()} at f >= {FMIN:g} Hz), "
+                    f"f in [{fb[in_band].min() if in_band.any() else np.nan:.6g}, "
+                    f"{fb[in_band].max() if in_band.any() else np.nan:.6g}] Hz")
+    out = cp.asarray(np.ascontiguousarray(cov.transpose(1, 2, 0)))
+    _csd_cache.clear()
+    _csd_cache[key] = out
+    return out
 
 
 # ---------------- waveform + response ----------------
 orbits = Orbits(filename=args.orbit_file, force_backend="cuda12x",
-                linear_interp_setup=False, t0=t0_orbits)
+                linear_interp_setup=True, t0=t0_orbits)
 
 sef = StableEMRIFisher(
     waveform_class=Circ1PAT1R,
@@ -153,6 +199,12 @@ del h_ref
 
 snr_ref = sef.compute_snr(*wave_params.values(), chi2, window=window, fmin=FMIN,
                           use_gpu=True, T=T_response, dt=DT)
+# signal content around the TDI notches, where the PE likelihood's noise is ill-defined
+F_NOTCH = 0.03  # Hz, ~c/4L, first notch of 2nd-generation XYZ
+snr_hi = sef.compute_snr(*wave_params.values(), chi2, window=window, fmin=F_NOTCH,
+                         use_gpu=True, T=T_response, dt=DT)
+logger.info(f"SNR^2 fraction above {F_NOTCH} Hz: {(snr_hi / snr_ref)**2:.3e}")
+
 d_L_ref = wave_params["dist"]
 wave_params["dist"] = d_L_ref * snr_ref / snr_target
 logger.info(f"SNR {snr_ref:.3f} at d_L={d_L_ref} Gpc -> d_L={wave_params['dist']:.6f} Gpc "

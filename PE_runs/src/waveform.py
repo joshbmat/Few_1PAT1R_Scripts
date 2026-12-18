@@ -16,9 +16,13 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import cupy as cp
 
-from fastlisaresponse import ResponseWrapper
-from fastlisaresponse.tdiconfig import TDIConfig
-from fastlisaresponse.utils.parallelbase import ParallelModuleBase
+try:
+    from fastlisaresponse import ResponseWrapper
+    from fastlisaresponse.tdiconfig import TDIConfig
+    from fastlisaresponse.utils.parallelbase import ParallelModuleBase
+except ImportError:  # l2d-dev lisa-analysis-tools, which absorbed fastlisaresponse
+    from lisatools.response import ResponseWrapper, TDIConfig
+    from lisatools.response.parallelbase import FastLISAResponseParallelModule as ParallelModuleBase
 from lisatools.detector import Orbits
 
 

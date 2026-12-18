@@ -102,7 +102,7 @@ def noise_csd(f, **kwargs):
 
 # ---------------- waveform + response ----------------
 orbits = Orbits(filename=args.orbit_file, force_backend="cuda12x",
-                linear_interp_setup=False, t0=t0_orbits)
+                linear_interp_setup=True, t0=t0_orbits)
 
 sef = StableEMRIFisher(
     waveform_class=Circ1PAT1R,

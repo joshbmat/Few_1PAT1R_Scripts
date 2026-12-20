@@ -1,0 +1,85 @@
+# SNR=75 study, mass ratio 1e-04: 1PA injection (all 1PA effects), recovery: rec_1PA_evol.
+# Detector-frame masses. p0 tuned with TrajectoryCirc1PAT1R (evolve_primary=True) to plunge
+# at 1.75 yr (0PA Kerr and evolve_chi1=false recoveries also plunge in [1.74, 1.76] yr).
+# Sky / orientation: theta_S=phi_S=theta_K=45 deg, phi_K=135 deg (inclination 60 deg).
+# d_L is a reference distance only: PE_response.py rescales it to reach Waveform.SNR.
+# Paths are for the Manneback cluster (LISA_DIR=/home/ucl/cp3/bdepoort/LISA). The Mojito noise brick is
+# also used as L1 timing source (t0, dt, laser frequency), as in fisher_snr50.py.
+Data:
+  orbit_file: /home/ucl/cp3/bdepoort/LISA/esa-trailing-orbits-mojito_validation_test_2.h5
+  mojito_l1_file: /home/ucl/cp3/bdepoort/LISA/NOISE_731d_2.5s_L1_source0_0_20251206T220508924302Z.h5
+  noise_file: /home/ucl/cp3/bdepoort/LISA/NOISE_731d_2.5s_L1_source0_0_20251206T220508924302Z.h5
+Injection:
+  EMRI:
+    M: 1200000.0
+    mu: 120.0
+    a: 0.0002
+    p0: 15.693
+    e0: 0.0
+    chi2: 0.9
+    x_I0: 1.0
+    d_L: 1.0
+    theta_S: 0.7853981633974483
+    phi_S: 0.7853981633974483
+    theta_K: 0.7853981633974483
+    phi_K: 2.356194490192345
+    Phi_phi0: 0.5917337285168199
+    Phi_theta0: 6.13001602516006
+    Phi_r0: 4.782381792256834
+  Waveform:
+    model: 1PAT1R
+    SNR: 75.0
+    evolve_chi1: true
+    include_1PA_amps: true
+    dt: 5.0
+    T: 2.0
+    mode_selection_threshold: 0.0
+    inspiral_kwargs:
+      DENSE_STEPPING: 0
+      max_init_len: 1000
+    summation_kwargs:
+      pad_output: true
+    amplitude_kwargs: {}
+Response:
+  tdi_gen: 2nd generation
+  tdi_chan: XYZ
+  order: 40
+  offset: 550.0
+  n_samples_delay: 1000
+  t_buffer: 10000.0
+  flip_hx: true
+  is_ecliptic_latitude: false
+Recovery:
+  Waveform:
+    model: 1PAT1R
+    evolve_chi1: false
+    include_1PA_amps: true
+    dt: 5.0
+    T: 2.0
+    mode_selection_threshold: 0.0
+    inspiral_kwargs:
+      DENSE_STEPPING: 0
+      max_init_len: 1000
+    summation_kwargs:
+      pad_output: true
+    amplitude_kwargs: {}
+    lmax: 5
+Sampler:
+  name: snr75_eps4_inj_1PA_rec_1PA_evol
+  windowing: true
+  filter_freq: true
+  # upper bound only: the job is stopped by its 20 h walltime (see submit_pe_snr75.sh)
+  num_samples: 100000
+  burn_in: 0
+  use_gpu: true
+  n_temps: 1
+  n_walkers: 100
+  d: 5
+  continue_run: false
+  sampling_data_path: ./sampling_data
+  plots_path: ./Plots
+  fixed_params:
+    - x_I0
+    - e0
+    - Phi_theta0
+    - Phi_r0
